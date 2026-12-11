@@ -21,17 +21,18 @@ HELP_TEXT = (
     "📊 <b>General &amp; Group Statistics</b>\n"
     "• <code>/start</code> — Check bot readiness\n"
     "• <code>/help</code> — Show this command directory\n"
-    "• <code>/stats</code> — All-time group media, link &amp; duplicate stats\n"
+    "• <code>/stats</code> — All-time group media, link &amp; blocked stats\n"
     "• <code>/weekstats</code> — Last 7 days stats, daily average &amp; top members\n"
     "• <code>/monthstats</code> — Last 30 days stats with category shares\n\n"
     "🛡️ <b>Admin Group Moderation</b>\n"
     "• <code>/dupmed</code> — Toggle auto-removal of duplicate media (ON/OFF)\n"
     "• <code>/duplink</code> — Toggle auto-removal of duplicate links (ON/OFF)\n"
-    "• <code>/alldup</code> — Master toggle for both duplicate media &amp; links\n"
+    "• <code>/explink</code> — Toggle auto-removal of expired/invalid links (ON/OFF)\n"
+    "• <code>/alldup</code> — Master toggle for all media &amp; link filters\n"
     "• <code>/inac &lt;days&gt;</code> — List members inactive for ≥ N days\n"
     "• <code>/inac warn &lt;days&gt;</code> — Mention inactive members in safe batches\n"
     "• <code>/inac ban &lt;days&gt;</code> — Kick inactive members (with confirmation)\n"
-    "• <code>/auth</code> / <code>/unauth</code> — Reply to exempt/unexempt a member from duplicate filters\n\n"
+    "• <code>/auth</code> / <code>/unauth</code> — Reply to exempt/unexempt a member from auto-filters\n\n"
     "🔍 <b>Telegram &amp; Web URL Inspector</b>\n"
     "• <code>/check &lt;links&gt;</code> — Inspect <code>t.me</code>, <code>@username</code>, or web URLs\n"
     "• <code>/bulk</code> — Reply to or upload a <code>.txt</code>/<code>.csv</code> file to batch-check links"
@@ -71,6 +72,7 @@ def _format_stats_report(
         f"🎭 <b>Stickers/GIFs:</b> {counts['sticker_gif']}{_pct(counts['sticker_gif'])}",
         f"🔗 <b>Links Shared:</b> {counts['link']}{_pct(counts['link'])}",
         f"🚫 <b>Duplicates Blocked:</b> {counts['dup_blocked']}",
+        f"⏳ <b>Expired/Invalid Links Blocked:</b> {counts.get('exp_blocked', 0)}",
         f"📦 <b>Total Tracked Items:</b> {total_items}",
     ]
 

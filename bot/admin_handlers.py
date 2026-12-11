@@ -115,6 +115,21 @@ def register_admin_handlers(app: Client, db: Database, settings: Settings) -> No
             parse_mode=enums.ParseMode.HTML,
         )
 
+    async def explink_cmd(client: Client, message: Message) -> None:
+        if not await ensure_admin_and_bot_perms(
+            client,
+            message,
+            delete_after=settings.alert_auto_delete_seconds,
+            require_delete=True,
+        ):
+            return
+        enabled = await db.toggle_exp_link(message.chat.id)
+        status = "✅ ON" if enabled else "❌ OFF"
+        await message.reply_text(
+            f"⏳ <b>Expired / Invalid Link Removal:</b> {status}",
+            parse_mode=enums.ParseMode.HTML,
+        )
+
     async def alldup_cmd(client: Client, message: Message) -> None:
         if not await ensure_admin_and_bot_perms(
             client,
@@ -126,7 +141,7 @@ def register_admin_handlers(app: Client, db: Database, settings: Settings) -> No
         enabled = await db.toggle_all_dup(message.chat.id)
         status = "✅ ON" if enabled else "❌ OFF"
         await message.reply_text(
-            f"🛡️ <b>All Duplicate Removal (Media + Links):</b> {status}",
+            f"🛡️ <b>All Auto-Filters (Duplicate Media, Duplicate Links &amp; Expired Links):</b> {status}",
             parse_mode=enums.ParseMode.HTML,
         )
 
@@ -140,14 +155,14 @@ def register_admin_handlers(app: Client, db: Database, settings: Settings) -> No
             await send_temp_message(
                 client,
                 message.chat.id,
-                "⚠️ Reply to a member's message with <code>/auth</code> to exempt them from duplicate filters.",
+                "⚠️ Reply to a member's message with <code>/auth</code> to exempt them from link/media filters.",
                 delete_after=settings.alert_auto_delete_seconds,
             )
             return
         assert message.from_user is not None
         await db.authorize_user(message.chat.id, target.id, message.from_user.id)
         await message.reply_text(
-            f"✅ Authorized {format_user_mention(target.id, target.first_name, target.username)} (exempt from duplicate removal).",
+            f"✅ Authorized {format_user_mention(target.id, target.first_name, target.username)} (exempt from auto-removal filters).",
             parse_mode=enums.ParseMode.HTML,
         )
 
@@ -392,6 +407,7 @@ def register_admin_handlers(app: Client, db: Database, settings: Settings) -> No
 
     app.add_handler(MessageHandler(dupmed_cmd, filters.command("dupmed")), group=0)
     app.add_handler(MessageHandler(duplink_cmd, filters.command("duplink")), group=0)
+    app.add_handler(MessageHandler(explink_cmd, filters.command("explink")), group=0)
     app.add_handler(MessageHandler(alldup_cmd, filters.command("alldup")), group=0)
     app.add_handler(MessageHandler(auth_cmd, filters.command("auth")), group=0)
     app.add_handler(MessageHandler(unauth_cmd, filters.command("unauth")), group=0)

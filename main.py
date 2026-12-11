@@ -82,7 +82,7 @@ async def run() -> None:
     register_general_handlers(bot_client, db, settings)
     register_admin_handlers(bot_client, db, settings)
     register_url_handlers(bot_client, settings, tg_checker, web_checker)
-    register_group_watcher(bot_client, db, settings)
+    register_group_watcher(bot_client, db, settings, tg_checker, web_checker)
 
     cleanup_task = asyncio.create_task(_periodic_cache_cleanup(db))
 

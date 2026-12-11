@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 from typing import Any
 
@@ -9,11 +10,22 @@ from hydrogram.handlers import MessageHandler, RawUpdateHandler
 from hydrogram.raw import types as raw_types
 from hydrogram.types import Message
 
+try:
+    from hydrogram.handlers import EditedMessageHandler
+except ImportError:
+    EditedMessageHandler = None  # type: ignore[assignment,misc]
+
+from checkers.tg_checker import TelegramLinkChecker
+from checkers.web_checker import WebURLChecker
 from config import Settings
 from database.db import Database
 from utils.media_utils import extract_media_fingerprint
 from utils.tg_helpers import is_group_admin, send_temp_message
-from utils.url_utils import extract_links_from_message, normalize_url
+from utils.url_utils import (
+    classify_telegram_link,
+    extract_links_from_message,
+    normalize_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +37,13 @@ def _build_full_name(user: object) -> str:
     return full or str(getattr(user, "id", "Unknown"))
 
 
-def register_group_watcher(app: Client, db: Database, settings: Settings) -> None:
+def register_group_watcher(
+    app: Client,
+    db: Database,
+    settings: Settings,
+    tg_checker: TelegramLinkChecker,
+    web_checker: WebURLChecker,
+) -> None:
     async def watch_group_message(client: Client, message: Message) -> None:
         if message.chat.type not in {enums.ChatType.GROUP, enums.ChatType.SUPERGROUP}:
             return
@@ -54,7 +72,7 @@ def register_group_watcher(app: Client, db: Database, settings: Settings) -> Non
                 increment_messages=1,
             )
 
-        # Skip command messages from duplicate link/media enforcement
+        # Skip command messages from duplicate/expired link & media enforcement
         raw_text = message.text or message.caption or ""
         if raw_text.startswith("/"):
             return
@@ -76,7 +94,7 @@ def register_group_watcher(app: Client, db: Database, settings: Settings) -> Non
         if media_fp is None and not normalized_links:
             return
 
-        # 4. Check group duplicate removal toggles & privilege exemptions
+        # 4. Check group moderation toggles & privilege exemptions
         group_cfg = await db.get_group_settings(chat_id)
         is_exempt = (
             is_anon_group_admin
@@ -107,7 +125,7 @@ def register_group_watcher(app: Client, db: Database, settings: Settings) -> Non
                     )
                     return
                 except (MessageDeleteForbidden, MessageIdInvalid, FloodWait) as exc:
-                    logger.debug("Could not delete duplicate media in %s: %s", chat_id, exc)
+                    logger.warning("Could not delete duplicate media in %s: %s", chat_id, exc)
 
         # 6. Enforce Duplicate Link Removal
         if group_cfg.dup_link_enabled and normalized_links and not is_exempt:
@@ -129,9 +147,34 @@ def register_group_watcher(app: Client, db: Database, settings: Settings) -> Non
                     )
                     return
                 except (MessageDeleteForbidden, MessageIdInvalid, FloodWait) as exc:
-                    logger.debug("Could not delete duplicate link in %s: %s", chat_id, exc)
+                    logger.warning("Could not delete duplicate link in %s: %s", chat_id, exc)
 
-        # 7. Persist first-seen media & links
+        # 7. Enforce Expired / Invalid Link Removal
+        if group_cfg.exp_link_enabled and raw_links and not is_exempt:
+            for raw_url in raw_links[:5]:
+                tg_target = classify_telegram_link(raw_url)
+                if tg_target is not None:
+                    res = await tg_checker.inspect(tg_target)
+                else:
+                    res = await web_checker.inspect(raw_url)
+
+                if not res.get("is_valid", False):
+                    reason = html.escape(str(res.get("classification") or "Invalid / Expired"))
+                    try:
+                        await message.delete()
+                        await db.log_media_events(chat_id, actor_id, ["exp_blocked"])
+                        await send_temp_message(
+                            client,
+                            chat_id,
+                            f"⚠️ Expired or invalid link removed! (<i>{reason}</i>)\n"
+                            f"⏱️ Auto-deleting in {settings.alert_auto_delete_seconds} seconds...",
+                            delete_after=settings.alert_auto_delete_seconds,
+                        )
+                        return
+                    except (MessageDeleteForbidden, MessageIdInvalid, FloodWait) as exc:
+                        logger.warning("Could not delete expired link in %s: %s", chat_id, exc)
+
+        # 8. Persist first-seen valid media & links
         if media_fp is not None and media_fp.check_duplicate:
             is_already_seen = await db.is_duplicate_media(
                 chat_id, media_fp.file_unique_id, media_fp.fingerprint
@@ -198,6 +241,11 @@ def register_group_watcher(app: Client, db: Database, settings: Settings) -> Non
         MessageHandler(watch_group_message, filters.group & ~filters.service),
         group=1,
     )
+    if EditedMessageHandler is not None:
+        app.add_handler(
+            EditedMessageHandler(watch_group_message, filters.group & ~filters.service),
+            group=1,
+        )
     app.add_handler(
         RawUpdateHandler(watch_raw_reaction),
         group=1,

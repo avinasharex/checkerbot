@@ -15,6 +15,7 @@ class GroupSettings:
     chat_id: int
     dup_media_enabled: bool = True
     dup_link_enabled: bool = True
+    exp_link_enabled: bool = True
     updated_at: int = 0
 
 
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS group_settings (
     chat_id INTEGER PRIMARY KEY,
     dup_media_enabled INTEGER NOT NULL DEFAULT 1,
     dup_link_enabled INTEGER NOT NULL DEFAULT 1,
+    exp_link_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -52,7 +54,7 @@ CREATE TABLE IF NOT EXISTS media_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    category TEXT NOT NULL, -- photo | video | document | audio | sticker_gif | link | dup_blocked
+    category TEXT NOT NULL, -- photo | video | document | audio | sticker_gif | link | dup_blocked | exp_blocked
     created_at INTEGER NOT NULL
 );
 
@@ -120,6 +122,13 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         async with self._write_lock:
             await self._conn.executescript(SCHEMA_SQL)
+            # Auto-migrate existing DBs that predate exp_link_enabled
+            async with self._conn.execute("PRAGMA table_info(group_settings)") as cur:
+                cols = {row["name"] for row in await cur.fetchall()}
+            if "exp_link_enabled" not in cols:
+                await self._conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN exp_link_enabled INTEGER NOT NULL DEFAULT 1"
+                )
             await self._conn.commit()
 
     async def close(self) -> None:
@@ -134,11 +143,11 @@ class Database:
         return self._conn
 
     # ------------------------------------------------------------------
-    # Group Settings & Duplicate Toggles (Default: Both ON)
+    # Group Settings & Moderation Toggles (Default: All ON)
     # ------------------------------------------------------------------
     async def get_group_settings(self, chat_id: int) -> GroupSettings:
         async with self.conn.execute(
-            "SELECT chat_id, dup_media_enabled, dup_link_enabled, updated_at "
+            "SELECT chat_id, dup_media_enabled, dup_link_enabled, exp_link_enabled, updated_at "
             "FROM group_settings WHERE chat_id = ?",
             (chat_id,),
         ) as cursor:
@@ -148,11 +157,13 @@ class Database:
                 chat_id=chat_id,
                 dup_media_enabled=True,
                 dup_link_enabled=True,
+                exp_link_enabled=True,
             )
         return GroupSettings(
             chat_id=row["chat_id"],
             dup_media_enabled=bool(row["dup_media_enabled"]),
             dup_link_enabled=bool(row["dup_link_enabled"]),
+            exp_link_enabled=bool(row["exp_link_enabled"]),
             updated_at=row["updated_at"],
         )
 
@@ -163,13 +174,13 @@ class Database:
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, exp_link_enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     dup_media_enabled = excluded.dup_media_enabled,
                     updated_at = excluded.updated_at
                 """,
-                (chat_id, int(new_val), int(current.dup_link_enabled), now),
+                (chat_id, int(new_val), int(current.dup_link_enabled), int(current.exp_link_enabled), now),
             )
             await self.conn.commit()
         return new_val
@@ -181,32 +192,53 @@ class Database:
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, exp_link_enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     dup_link_enabled = excluded.dup_link_enabled,
                     updated_at = excluded.updated_at
                 """,
-                (chat_id, int(current.dup_media_enabled), int(new_val), now),
+                (chat_id, int(current.dup_media_enabled), int(new_val), int(current.exp_link_enabled), now),
+            )
+            await self.conn.commit()
+        return new_val
+
+    async def toggle_exp_link(self, chat_id: int) -> bool:
+        current = await self.get_group_settings(chat_id)
+        new_val = not current.exp_link_enabled
+        now = int(time.time())
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, exp_link_enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    exp_link_enabled = excluded.exp_link_enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, int(current.dup_media_enabled), int(current.dup_link_enabled), int(new_val), now),
             )
             await self.conn.commit()
         return new_val
 
     async def toggle_all_dup(self, chat_id: int) -> bool:
         current = await self.get_group_settings(chat_id)
-        new_val = not (current.dup_media_enabled and current.dup_link_enabled)
+        new_val = not (
+            current.dup_media_enabled and current.dup_link_enabled and current.exp_link_enabled
+        )
         now = int(time.time())
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO group_settings (chat_id, dup_media_enabled, dup_link_enabled, exp_link_enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     dup_media_enabled = excluded.dup_media_enabled,
                     dup_link_enabled = excluded.dup_link_enabled,
+                    exp_link_enabled = excluded.exp_link_enabled,
                     updated_at = excluded.updated_at
                 """,
-                (chat_id, int(new_val), int(new_val), now),
+                (chat_id, int(new_val), int(new_val), int(new_val), now),
             )
             await self.conn.commit()
         return new_val
@@ -340,6 +372,7 @@ class Database:
             "sticker_gif": 0,
             "link": 0,
             "dup_blocked": 0,
+            "exp_blocked": 0,
         }
 
         async with self.conn.execute(
@@ -358,7 +391,7 @@ class Database:
                    u.username, COUNT(*) AS total
             FROM media_logs m
             LEFT JOIN user_activity u ON u.chat_id = m.chat_id AND u.user_id = m.user_id
-            WHERE m.chat_id = ? AND m.category != 'dup_blocked'{time_clause.replace('created_at', 'm.created_at')}
+            WHERE m.chat_id = ? AND m.category NOT IN ('dup_blocked', 'exp_blocked'){time_clause.replace('created_at', 'm.created_at')}
             GROUP BY m.user_id
             ORDER BY total DESC
             LIMIT 5

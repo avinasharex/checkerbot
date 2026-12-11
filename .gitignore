@@ -1,4 +1,5 @@
-﻿# Environment & Secrets
+﻿@"
+# Environment & Secrets
 .env
 *.session
 *.session-journal
@@ -24,3 +25,4 @@ build/
 *.zip
 .vscode/
 .idea/
+"@ | Set-Content -Encoding UTF8 .gitignore

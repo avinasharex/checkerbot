@@ -28,6 +28,12 @@ from utils.url_utils import TelegramLinkTarget
 logger = logging.getLogger(__name__)
 
 _MEMBER_COUNT_RE = re.compile(r"([\d\s,]+)\s+(members|subscribers)", re.IGNORECASE)
+_GENERIC_TG_TITLES = {
+    "telegram",
+    "telegram messenger",
+    "telegram: join group chat",
+    "join group chat on telegram",
+}
 
 
 class TelegramLinkChecker:
@@ -48,7 +54,7 @@ class TelegramLinkChecker:
     async def inspect(
         self, target: TelegramLinkTarget, bypass_cache: bool = False
     ) -> dict[str, Any]:
-        cache_key = f"tg:{target.kind}:{target.identifier}"
+        cache_key = f"tg_v2:{target.kind}:{target.identifier}"
         if not bypass_cache:
             cached = await self._db.get_cached_url_result(cache_key)
             if cached is not None:
@@ -89,10 +95,15 @@ class TelegramLinkChecker:
         )
         return result
 
-    async def _fetch_tme_preview(self, preview_url: str) -> tuple[int | None, str | None, str | None]:
-        """Parse https://t.me/... HTML for title and member/subscriber count."""
+    async def _fetch_tme_preview(
+        self, preview_url: str
+    ) -> tuple[int | None, str | None, str | None, str | None]:
+        """Parse https://t.me/... HTML for title, member/subscriber count, and description."""
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; LinkInspectorBot/1.0)",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+            ),
             "Accept-Language": "en-US,en;q=0.9",
         }
         try:
@@ -106,12 +117,26 @@ class TelegramLinkChecker:
                 soup = BeautifulSoup(html_text, "html.parser")
                 title_el = soup.select_one(".tgme_page_title span, .tgme_page_title")
                 extra_el = soup.select_one(".tgme_page_extra")
+                desc_el = soup.select_one(".tgme_page_description")
+
                 title = title_el.get_text(" ", strip=True) if title_el else None
                 extra = extra_el.get_text(" ", strip=True) if extra_el else None
-                return resp.status, title, extra
+                desc = desc_el.get_text(" ", strip=True) if desc_el else None
+                return resp.status, title, extra, desc
         except Exception as exc:
             logger.debug("t.me preview fetch failed for %s: %s", preview_url, exc)
-            return None, None, None
+            return None, None, None, None
+
+    @staticmethod
+    def _is_generic_placeholder_title(title: str | None) -> bool:
+        if not title:
+            return True
+        norm = " ".join(title.lower().split())
+        if norm in _GENERIC_TG_TITLES:
+            return True
+        if norm.startswith("telegram: contact") or norm.startswith("telegram: join"):
+            return True
+        return False
 
     @staticmethod
     def _parse_member_count(extra_text: str | None) -> int | None:
@@ -125,16 +150,26 @@ class TelegramLinkChecker:
 
     async def _inspect_public_username(self, target: TelegramLinkTarget) -> dict[str, Any]:
         preview_url = target.preview_url or f"https://t.me/{target.identifier}"
-        status, title, extra = await self._fetch_tme_preview(preview_url)
+        status, title, extra, desc = await self._fetch_tme_preview(preview_url)
 
-        if title and not title.lower().startswith("telegram: contact"):
+        desc_lower = (desc or "").lower()
+        is_expired_or_missing = any(
+            phrase in desc_lower
+            for phrase in ("expired", "doesn't exist", "does not exist", "not found")
+        )
+
+        if (
+            not self._is_generic_placeholder_title(title)
+            and extra is not None
+            and not is_expired_or_missing
+        ):
             members = self._parse_member_count(extra)
             kind_label = "Active Public Channel/Group"
-            if extra and extra.startswith("@"):
+            if extra.startswith("@"):
                 kind_label = "Active Public User/Bot"
-            elif extra and "subscriber" in extra.lower():
+            elif "subscriber" in extra.lower():
                 kind_label = "Active Public Channel"
-            elif extra and "member" in extra.lower():
+            elif "member" in extra.lower():
                 kind_label = "Active Public Group"
 
             return {
@@ -167,7 +202,7 @@ class TelegramLinkChecker:
             "approval_required": None,
             "ssl_valid": True,
             "threat_verdict": "N/A",
-            "error": "Username not found or banned on Telegram",
+            "error": "Username not found, expired, or banned on Telegram",
         }
 
     async def _mtproto_resolve_username(
@@ -233,12 +268,24 @@ class TelegramLinkChecker:
 
     async def _inspect_private_invite(self, target: TelegramLinkTarget) -> dict[str, Any]:
         preview_url = target.preview_url or f"https://t.me/+{target.identifier}"
-        status, title, extra = await self._fetch_tme_preview(preview_url)
+        status, title, extra, desc = await self._fetch_tme_preview(preview_url)
 
         if self._user_client is not None:
             return await self._mtproto_check_invite(target, preview_url, status)
 
-        if title and not title.lower().startswith("telegram: contact"):
+        desc_lower = (desc or "").lower()
+        is_expired = any(
+            phrase in desc_lower
+            for phrase in ("expired", "revoked", "invalid", "doesn't exist", "does not exist")
+        )
+
+        # Valid t.me/+hash preview ALWAYS has a real chat title (not "Telegram: Join Group Chat")
+        # and a member/subscriber counter in .tgme_page_extra
+        if (
+            not self._is_generic_placeholder_title(title)
+            and extra is not None
+            and not is_expired
+        ):
             members = self._parse_member_count(extra)
             return {
                 "input_url": target.raw,
