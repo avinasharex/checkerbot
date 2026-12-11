@@ -1,9 +1,7 @@
-
-@"
+cat << 'EOF' > requirements.txt
 hydrogram==0.2.0
 aiohttp>=3.11.13
 beautifulsoup4>=4.13.3
-lxml>=5.3.1
 aiosqlite>=0.21.0
 python-dotenv>=1.0.1
-"@ | Set-Content -Encoding UTF8 requirements.txt
+EOF
