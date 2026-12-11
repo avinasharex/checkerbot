@@ -1,0 +1,26 @@
+﻿# Environment & Secrets
+.env
+*.session
+*.session-journal
+
+# Virtual Environment
+.venv/
+venv/
+
+# Database & Local Data
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python Cache & Build Files
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Archives & IDE
+*.zip
+.vscode/
+.idea/

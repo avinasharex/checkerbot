@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import logging
+import re
+import time
+from typing import Any
+
+import aiohttp
+from bs4 import BeautifulSoup
+from hydrogram import Client, enums
+from hydrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
+    FloodWait,
+    InviteHashEmpty,
+    InviteHashExpired,
+    InviteHashInvalid,
+    PeerIdInvalid,
+    UsernameInvalid,
+    UsernameNotOccupied,
+)
+from hydrogram.raw import functions, types as raw_types
+
+from config import Settings
+from database.db import Database
+from utils.url_utils import TelegramLinkTarget
+
+logger = logging.getLogger(__name__)
+
+_MEMBER_COUNT_RE = re.compile(r"([\d\s,]+)\s+(members|subscribers)", re.IGNORECASE)
+
+
+class TelegramLinkChecker:
+    """Hybrid Telegram link inspector using t.me web preview + optional MTProto fallback."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        session: aiohttp.ClientSession,
+        user_client: Client | None = None,
+    ) -> None:
+        self._settings = settings
+        self._db = db
+        self._session = session
+        self._user_client = user_client
+
+    async def inspect(
+        self, target: TelegramLinkTarget, bypass_cache: bool = False
+    ) -> dict[str, Any]:
+        cache_key = f"tg:{target.kind}:{target.identifier}"
+        if not bypass_cache:
+            cached = await self._db.get_cached_url_result(cache_key)
+            if cached is not None:
+                cached_copy = dict(cached)
+                cached_copy["input_url"] = target.raw
+                cached_copy["cached"] = True
+                return cached_copy
+
+        started = time.perf_counter()
+        result: dict[str, Any]
+
+        if target.kind == "private_post":
+            result = await self._inspect_private_post(target)
+        elif target.kind == "private_invite":
+            result = await self._inspect_private_invite(target)
+        elif target.kind == "public_username":
+            result = await self._inspect_public_username(target)
+        else:
+            result = {
+                "input_url": target.raw,
+                "kind": "telegram",
+                "is_valid": False,
+                "classification": "Unsupported Telegram Link",
+                "final_url": target.preview_url or target.raw,
+                "status_code": None,
+                "title": None,
+                "member_count": None,
+                "approval_required": None,
+                "ssl_valid": True,
+                "threat_verdict": "N/A",
+                "error": "Unrecognized Telegram link format",
+            }
+
+        result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        result["cached"] = False
+        await self._db.set_cached_url_result(
+            cache_key, result, self._settings.url_cache_ttl_seconds
+        )
+        return result
+
+    async def _fetch_tme_preview(self, preview_url: str) -> tuple[int | None, str | None, str | None]:
+        """Parse https://t.me/... HTML for title and member/subscriber count."""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; LinkInspectorBot/1.0)",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        try:
+            async with self._session.get(
+                preview_url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=self._settings.request_timeout_seconds),
+            ) as resp:
+                html_text = await resp.text(errors="replace")
+                soup = BeautifulSoup(html_text, "html.parser")
+                title_el = soup.select_one(".tgme_page_title span, .tgme_page_title")
+                extra_el = soup.select_one(".tgme_page_extra")
+                title = title_el.get_text(" ", strip=True) if title_el else None
+                extra = extra_el.get_text(" ", strip=True) if extra_el else None
+                return resp.status, title, extra
+        except Exception as exc:
+            logger.debug("t.me preview fetch failed for %s: %s", preview_url, exc)
+            return None, None, None
+
+    @staticmethod
+    def _parse_member_count(extra_text: str | None) -> int | None:
+        if not extra_text:
+            return None
+        match = _MEMBER_COUNT_RE.search(extra_text)
+        if not match:
+            return None
+        digits = re.sub(r"[^\d]", "", match.group(1))
+        return int(digits) if digits else None
+
+    async def _inspect_public_username(self, target: TelegramLinkTarget) -> dict[str, Any]:
+        preview_url = target.preview_url or f"https://t.me/{target.identifier}"
+        status, title, extra = await self._fetch_tme_preview(preview_url)
+
+        if title and not title.lower().startswith("telegram: contact"):
+            members = self._parse_member_count(extra)
+            kind_label = "Active Public Channel/Group"
+            if extra and extra.startswith("@"):
+                kind_label = "Active Public User/Bot"
+            elif extra and "subscriber" in extra.lower():
+                kind_label = "Active Public Channel"
+            elif extra and "member" in extra.lower():
+                kind_label = "Active Public Group"
+
+            return {
+                "input_url": target.raw,
+                "kind": "telegram",
+                "is_valid": True,
+                "classification": kind_label,
+                "final_url": preview_url,
+                "status_code": status,
+                "title": title,
+                "member_count": members,
+                "approval_required": False,
+                "ssl_valid": True,
+                "threat_verdict": "N/A",
+                "error": None,
+            }
+
+        if self._user_client is not None:
+            return await self._mtproto_resolve_username(target, preview_url, status)
+
+        return {
+            "input_url": target.raw,
+            "kind": "telegram",
+            "is_valid": False,
+            "classification": "Banned / Unavailable / Unoccupied",
+            "final_url": preview_url,
+            "status_code": status,
+            "title": None,
+            "member_count": None,
+            "approval_required": None,
+            "ssl_valid": True,
+            "threat_verdict": "N/A",
+            "error": "Username not found or banned on Telegram",
+        }
+
+    async def _mtproto_resolve_username(
+        self, target: TelegramLinkTarget, preview_url: str, http_status: int | None
+    ) -> dict[str, Any]:
+        assert self._user_client is not None
+        try:
+            chat = await self._user_client.get_chat(target.identifier)
+            chat_type = getattr(chat, "type", None)
+            if chat_type == enums.ChatType.CHANNEL:
+                label = "Active Public Channel"
+            elif chat_type in {enums.ChatType.SUPERGROUP, enums.ChatType.GROUP}:
+                label = "Active Public Group"
+            elif chat_type == enums.ChatType.BOT:
+                label = "Active Telegram Bot"
+            else:
+                label = "Active Telegram User"
+
+            title = getattr(chat, "title", None) or " ".join(
+                filter(None, [getattr(chat, "first_name", None), getattr(chat, "last_name", None)])
+            )
+            return {
+                "input_url": target.raw,
+                "kind": "telegram",
+                "is_valid": True,
+                "classification": label,
+                "final_url": preview_url,
+                "status_code": http_status,
+                "title": title or target.identifier,
+                "member_count": getattr(chat, "members_count", None),
+                "approval_required": False,
+                "ssl_valid": True,
+                "threat_verdict": "N/A",
+                "error": None,
+            }
+        except (UsernameNotOccupied, UsernameInvalid, PeerIdInvalid):
+            classification = "Unoccupied / Invalid Username"
+            err = "Username does not exist"
+        except (ChannelPrivate, ChannelInvalid):
+            classification = "Banned / Private / Unavailable"
+            err = "Channel is banned or inaccessible"
+        except FloodWait as exc:
+            classification = "Rate Limited (FloodWait)"
+            err = f"MTProto FloodWait ({exc.value}s)"
+        except Exception as exc:
+            classification = "Unavailable"
+            err = str(exc)
+
+        return {
+            "input_url": target.raw,
+            "kind": "telegram",
+            "is_valid": False,
+            "classification": classification,
+            "final_url": preview_url,
+            "status_code": http_status,
+            "title": None,
+            "member_count": None,
+            "approval_required": None,
+            "ssl_valid": True,
+            "threat_verdict": "N/A",
+            "error": err,
+        }
+
+    async def _inspect_private_invite(self, target: TelegramLinkTarget) -> dict[str, Any]:
+        preview_url = target.preview_url or f"https://t.me/+{target.identifier}"
+        status, title, extra = await self._fetch_tme_preview(preview_url)
+
+        if self._user_client is not None:
+            return await self._mtproto_check_invite(target, preview_url, status)
+
+        if title and not title.lower().startswith("telegram: contact"):
+            members = self._parse_member_count(extra)
+            return {
+                "input_url": target.raw,
+                "kind": "telegram",
+                "is_valid": True,
+                "classification": "Active Private Invite",
+                "final_url": preview_url,
+                "status_code": status,
+                "title": title,
+                "member_count": members,
+                "approval_required": None,
+                "ssl_valid": True,
+                "threat_verdict": "N/A",
+                "error": None,
+            }
+
+        return {
+            "input_url": target.raw,
+            "kind": "telegram",
+            "is_valid": False,
+            "classification": "Revoked / Expired Invite",
+            "final_url": preview_url,
+            "status_code": status,
+            "title": None,
+            "member_count": None,
+            "approval_required": None,
+            "ssl_valid": True,
+            "threat_verdict": "N/A",
+            "error": "Invite link is expired, revoked, or invalid",
+        }
+
+    async def _mtproto_check_invite(
+        self, target: TelegramLinkTarget, preview_url: str, http_status: int | None
+    ) -> dict[str, Any]:
+        assert self._user_client is not None
+        try:
+            res = await self._user_client.invoke(
+                functions.messages.CheckChatInvite(hash=target.identifier)
+            )
+            if isinstance(res, raw_types.ChatInviteAlready):
+                chat = res.chat
+                return {
+                    "input_url": target.raw,
+                    "kind": "telegram",
+                    "is_valid": True,
+                    "classification": "Active Private Invite (Joined)",
+                    "final_url": preview_url,
+                    "status_code": http_status,
+                    "title": getattr(chat, "title", "Private Chat"),
+                    "member_count": getattr(chat, "participants_count", None),
+                    "approval_required": False,
+                    "ssl_valid": True,
+                    "threat_verdict": "N/A",
+                    "error": None,
+                }
+            if isinstance(res, raw_types.ChatInvite):
+                approval = bool(getattr(res, "request_needed", False))
+                label = (
+                    "Active Private Invite (Approval Required)"
+                    if approval
+                    else "Active Private Invite"
+                )
+                return {
+                    "input_url": target.raw,
+                    "kind": "telegram",
+                    "is_valid": True,
+                    "classification": label,
+                    "final_url": preview_url,
+                    "status_code": http_status,
+                    "title": getattr(res, "title", "Private Chat"),
+                    "member_count": getattr(res, "participants_count", None),
+                    "approval_required": approval,
+                    "ssl_valid": True,
+                    "threat_verdict": "N/A",
+                    "error": None,
+                }
+            if isinstance(res, raw_types.ChatInvitePeek):
+                chat = res.chat
+                return {
+                    "input_url": target.raw,
+                    "kind": "telegram",
+                    "is_valid": True,
+                    "classification": "Active Private Invite (Temporary Peek)",
+                    "final_url": preview_url,
+                    "status_code": http_status,
+                    "title": getattr(chat, "title", "Private Chat"),
+                    "member_count": getattr(chat, "participants_count", None),
+                    "approval_required": False,
+                    "ssl_valid": True,
+                    "threat_verdict": "N/A",
+                    "error": None,
+                }
+        except (InviteHashExpired, InviteHashInvalid, InviteHashEmpty):
+            classification = "Revoked / Expired Invite"
+            err = "Invite hash expired or revoked"
+        except ChannelPrivate:
+            classification = "Banned / Restricted Chat"
+            err = "Target chat is banned or inaccessible"
+        except FloodWait as exc:
+            classification = "Rate Limited (FloodWait)"
+            err = f"MTProto FloodWait ({exc.value}s)"
+        except Exception as exc:
+            classification = "Unavailable"
+            err = str(exc)
+
+        return {
+            "input_url": target.raw,
+            "kind": "telegram",
+            "is_valid": False,
+            "classification": classification,
+            "final_url": preview_url,
+            "status_code": http_status,
+            "title": None,
+            "member_count": None,
+            "approval_required": None,
+            "ssl_valid": True,
+            "threat_verdict": "N/A",
+            "error": err,
+        }
+
+    async def _inspect_private_post(self, target: TelegramLinkTarget) -> dict[str, Any]:
+        preview_url = target.preview_url or target.raw
+        chan_part = target.identifier.split("/")[0]
+        if self._user_client is not None and chan_part.lstrip("-").isdigit():
+            try:
+                chat = await self._user_client.get_chat(int(chan_part))
+                return {
+                    "input_url": target.raw,
+                    "kind": "telegram",
+                    "is_valid": True,
+                    "classification": "Private Channel/Group Post (Accessible)",
+                    "final_url": preview_url,
+                    "status_code": 200,
+                    "title": getattr(chat, "title", chan_part),
+                    "member_count": getattr(chat, "members_count", None),
+                    "approval_required": None,
+                    "ssl_valid": True,
+                    "threat_verdict": "N/A",
+                    "error": None,
+                }
+            except Exception:
+                pass
+
+        return {
+            "input_url": target.raw,
+            "kind": "telegram",
+            "is_valid": True,
+            "classification": "Private Channel/Group Post (Members Only)",
+            "final_url": preview_url,
+            "status_code": None,
+            "title": f"Internal Chat {chan_part}",
+            "member_count": None,
+            "approval_required": True,
+            "ssl_valid": True,
+            "threat_verdict": "N/A",
+            "error": None,
+        }
